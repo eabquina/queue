@@ -46,6 +46,8 @@ class IrCron(models.Model):
         return server_action.run()
 
     def method_direct_trigger(self):
+        self.ensure_one()
+        self.check_access("write")
         for cron in self:
             if not cron.run_as_queue_job:
                 super(IrCron, cron).method_direct_trigger()

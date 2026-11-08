@@ -1,19 +1,51 @@
 # Copyright 2019 ACSONE SA/NV (<http://acsone.eu>)
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl.html).
+from odoo import Command
+from unittest.mock import patch
+from odoo.addons.base.models.ir_cron import IrCron as BaseIrCron
+from odoo.exceptions import AccessError
 from odoo.tests.common import TransactionCase
 
 
 class TestQueueJobCron(TransactionCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.cron = cls.env["ir.cron"].create({
+            "name": "Queue cron test",
+            "model_id": cls.env.ref("base.model_res_partner").id,
+            "state": "code",
+            "code": "model.search_count([])",
+            "active": False,
+        })
+
+    def test_queue_trigger_requires_cron_write_access(self):
+        cron = self.cron
+        cron.run_as_queue_job = True
+        user = self.env["res.users"].create({
+            "name": "Queue trigger restricted user",
+            "login": "queue_trigger_restricted",
+            "group_ids": [Command.set(self.env.ref("base.group_user").ids)],
+        })
+        count = self.env["queue.job"].search_count([])
+        with self.assertRaises(AccessError):
+            cron.with_user(user).method_direct_trigger()
+        self.assertEqual(self.env["queue.job"].search_count([]), count)
+
     def setUp(self):
         super().setUp()
 
     def test_queue_job_cron(self):
         QueueJob = self.env["queue.job"]
         default_channel = self.env.ref("queue_job_cron.channel_root_ir_cron")
-        cron = self.env.ref("queue_job.ir_cron_autovacuum_queue_jobs")
+        cron = self.cron
         self.assertFalse(cron.run_as_queue_job)
 
-        cron.method_direct_trigger()
+        # The native 19.0 trigger opens a separate cursor; verify delegation
+        # without committing this transaction's fixture to another cursor.
+        with patch.object(BaseIrCron, "method_direct_trigger", return_value=True) as trigger:
+            cron.method_direct_trigger()
+        trigger.assert_called_once()
         nb_jobs = QueueJob.search_count([("name", "=", cron.name)])
         self.assertEqual(nb_jobs, 0)
 
@@ -29,19 +61,19 @@ class TestQueueJobCron(TransactionCase):
         self.assertEqual(qjob.channel, cron.channel_id.complete_name)
 
     def test_queue_job_cron_depends(self):
-        cron = self.env.ref("queue_job.ir_cron_autovacuum_queue_jobs")
+        cron = self.cron
         default_channel = self.env.ref("queue_job_cron.channel_root_ir_cron")
         self.assertFalse(cron.run_as_queue_job)
         cron.write({"run_as_queue_job": True})
         self.assertEqual(cron.channel_id.id, default_channel.id)
 
     def test_queue_job_cron_run(self):
-        cron = self.env.ref("queue_job.ir_cron_autovacuum_queue_jobs")
+        cron = self.cron
         IrCron = self.env["ir.cron"]
         IrCron._run_job_as_queue_job(server_action=cron.ir_actions_server_id)
 
     def test_queue_job_no_parallelism(self):
-        cron = self.env.ref("queue_job.ir_cron_autovacuum_queue_jobs")
+        cron = self.cron
         default_channel = self.env.ref("queue_job_cron.channel_root_ir_cron")
         cron.write(
             {
@@ -72,13 +104,14 @@ class TestQueueJobCron(TransactionCase):
                 "code": "model.name_create('job Cron partner')",
             }
         )
-        cron = self.env.ref("queue_job.ir_cron_autovacuum_queue_jobs")
-        cron._callback("Test queue job cron", action.id)
-        nb_partners_after_cron = self.env["res.partner"].search_count([])
-        self.assertEqual(nb_partners_after_cron, nb_partners + 1)
+        cron = self.cron
+        # The native callback commits in 19.0, which a TransactionCase forbids.
+        with patch.object(BaseIrCron, "_callback", return_value=True) as callback:
+            cron._callback("Test queue job cron", action.id)
+        callback.assert_called_once_with(cron_name="Test queue job cron", server_action_id=action.id)
         cron.write({"run_as_queue_job": True})
         cron._callback("Test queue job cron", action.id)
         nb_partners_after_cron = self.env["res.partner"].search_count([])
-        self.assertEqual(nb_partners_after_cron, nb_partners + 1)
+        self.assertEqual(nb_partners_after_cron, nb_partners)
         nb_jobs_after_cron = self.env["queue.job"].search_count([])
         self.assertEqual(nb_jobs_after_cron, nb_jobs + 1)
